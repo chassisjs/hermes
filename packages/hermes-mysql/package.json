@@ -1,6 +1,6 @@
 {
   "name": "@chassisjs/hermes-mysql",
-  "version": "1.0.0-alpha.29",
+  "version": "1.0.0-alpha.30",
   "description": "Production-Ready TypeScript Outbox Pattern for MySQL",
   "scripts": {
     "build": "rollup -c",

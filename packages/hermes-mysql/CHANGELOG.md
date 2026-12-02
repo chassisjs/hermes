@@ -3,7 +3,7 @@
 All notable changes to this project will be documented in this file.
 See [Conventional Commits](https://conventionalcommits.org) for commit guidelines.
 
-# Unreleased
+# [1.0.0-alpha.30](https://github.com/chassisjs/hermes/compare/v1.0.0-alpha.29...v1.0.0-alpha.30) (2026-12-02)
 
 ### Bug Fixes
 
