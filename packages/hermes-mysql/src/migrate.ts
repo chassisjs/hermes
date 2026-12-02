@@ -1,6 +1,7 @@
 import { assert, Duration, type HermesProjection } from '@chassisjs/hermes'
 import { type Pool, type PoolConnection, type RowDataPacket } from 'mysql2/promise'
 import { EventStoreMigrationTable, eventStoreMigrations } from './eventStoreSql.js'
+import { lockNameOf } from './createMutex.js'
 import { createProjectionTables } from './projectionTables.js'
 import {
   MigrationTable,
@@ -101,6 +102,13 @@ const applyMigrations = async (connection: PoolConnection, table: string, track:
 }
 
 /**
+ * The name of the lock of the migrations of a database: `hermes_migrations.<database>`, or its beginning and a hash
+ * of it when it is longer than the 64 characters that MySQL allows. Named locks are global on the server, so the name
+ * of the database keeps the migrations of other databases from waiting.
+ */
+const migrationLockName = (database: string) => lockNameOf(`hermes_migrations.${database}`)
+
+/**
  * Creates or updates the Hermes tables: `hermes_outbox`, `hermes_outbox_partition` and `hermes_migrations`, which
  * keeps the versions that were applied.
  *
@@ -137,7 +145,6 @@ const migrate = async (
 
   const lockTimeout = options?.lockTimeout ?? Duration.ofMinutes(10)
   const connection = await pool.getConnection()
-  const lockName = `CONCAT('hermes_migrations.', DATABASE())`
 
   let sessionLockWaitTimeout: unknown
 
@@ -147,7 +154,13 @@ const migrate = async (
     sessionLockWaitTimeout = session.lockWaitTimeout
     await connection.query('SET SESSION lock_wait_timeout = ?', [TableLockWaitTimeoutSeconds])
 
-    const [[{ locked }]] = await connection.query<RowDataPacket[]>(`SELECT GET_LOCK(${lockName}, ?) AS locked`, [
+    const [[{ database }]] = await connection.query<RowDataPacket[]>('SELECT DATABASE() AS `database`')
+
+    assert(typeof database === 'string', 'Hermes migrates the default database of the pool, but it has none.')
+
+    const lockName = migrationLockName(database)
+    const [[{ locked }]] = await connection.query<RowDataPacket[]>('SELECT GET_LOCK(?, ?) AS locked', [
+      lockName,
       Math.ceil(lockTimeout.ms / 1000),
     ])
 
@@ -165,7 +178,7 @@ const migrate = async (
 
       return applied
     } finally {
-      await connection.query(`SELECT RELEASE_LOCK(${lockName})`)
+      await connection.query('SELECT RELEASE_LOCK(?)', [lockName])
     }
   } finally {
     try {
@@ -179,4 +192,4 @@ const migrate = async (
   }
 }
 
-export { migrate, migrations, type Migration }
+export { migrate, migrationLockName, migrations, type Migration }

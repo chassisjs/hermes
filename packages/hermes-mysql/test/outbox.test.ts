@@ -3,7 +3,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, jest, test } from '@j
 import { CompiledQuery, Kysely, MysqlDialect } from 'kysely'
 import { MeterProvider, MetricReader, type MetricData } from '@opentelemetry/sdk-metrics'
 import { createPool as createCallbackPool } from 'mysql2'
-import { type Pool, type PoolOptions, type RowDataPacket } from 'mysql2/promise'
+import { createPool, type Pool, type PoolOptions, type RowDataPacket } from 'mysql2/promise'
 import { setTimeout } from 'node:timers/promises'
 import {
   createOutboxConsumer,
@@ -16,6 +16,7 @@ import {
   type OutboxConsumer,
 } from '../src/index.js'
 import { pendingPartitionsQuery } from '../src/createPollingStore.js'
+import { migrationLockName } from '../src/migrate.js'
 import { createMySql } from './mysql.js'
 
 jest.setTimeout(Duration.ofMinutes(5).ms)
@@ -135,6 +136,47 @@ describe('Migrations', () => {
         expect(Number(timeout)).toBe(5)
       } finally {
         await pollingPool.end()
+      }
+    })
+  })
+
+  test('migrates a database whose name is too long for a named lock, apart from a database with the same beginning', async () => {
+    await mysql.withDatabase(async ({ options, pool }) => {
+      const databases = [
+        'ell_heart_of_the_rockies_regional_medical_center',
+        'ell_heart_of_the_rockies_regional_medical_centre',
+      ]
+      const lockNames = databases.map(migrationLockName)
+      const holder = await pool.getConnection()
+      const pools = databases.map((database) => createPool({ ...options, database }))
+
+      try {
+        for (const database of databases) {
+          await pool.query(`CREATE DATABASE \`${database}\``)
+        }
+
+        expect(lockNames.map((name) => name.length)).toEqual([64, 64])
+        expect(lockNames[0]).not.toBe(lockNames[1])
+        expect(migrationLockName('test_1')).toBe('hermes_migrations.test_1')
+
+        const [[{ locked }]] = await holder.query<RowDataPacket[]>('SELECT GET_LOCK(?, 0) AS locked', [lockNames[1]])
+
+        expect(Number(locked)).toBe(1)
+
+        expect(await migrate(pools[0], { eventStore: true, lockTimeout: Duration.ofSeconds(1) })).toEqual([1])
+        await expect(migrate(pools[1], { lockTimeout: Duration.ofSeconds(1) })).rejects.toThrow(
+          /could not take the lock of the migrations/,
+        )
+
+        await holder.query('SELECT RELEASE_LOCK(?)', [lockNames[1]])
+
+        expect(await migrate(pools[1])).toEqual([1])
+      } finally {
+        holder.destroy()
+        await Promise.all(pools.map((databasePool) => databasePool.end()))
+        for (const database of databases) {
+          await pool.query(`DROP DATABASE IF EXISTS \`${database}\``)
+        }
       }
     })
   })

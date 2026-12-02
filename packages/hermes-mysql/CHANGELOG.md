@@ -3,6 +3,12 @@
 All notable changes to this project will be documented in this file.
 See [Conventional Commits](https://conventionalcommits.org) for commit guidelines.
 
+# Unreleased
+
+### Bug Fixes
+
+- `migrate` works on a database whose name is longer than 46 characters. The name of its lock (`hermes_migrations.<database>`) went over the 64 characters that MySQL allows for `GET_LOCK`, so the migration failed. A longer name now becomes its beginning and a hash of the whole of it, like the names of `createMutex`; a shorter one stays the same, so the instances of older versions still wait for the new ones.
+
 # [1.0.0-alpha.29](https://github.com/chassisjs/hermes/compare/v1.0.0-alpha.28...v1.0.0-alpha.29) (2026-11-23)
 
 ### Features

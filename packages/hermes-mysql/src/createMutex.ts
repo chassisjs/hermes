@@ -151,4 +151,4 @@ const createMutex = (params: { getOptions: () => PoolOptions; name: string; retr
   }
 }
 
-export { createMutex, type Mutex }
+export { createMutex, lockNameOf, type Mutex }
