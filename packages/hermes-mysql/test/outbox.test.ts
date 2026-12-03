@@ -697,6 +697,7 @@ describe('Review fixes', () => {
       const pending = pendingPartitionsQuery({ consumerName: 'app' })
       const partitions = await measure(pool, pending.text, pending.params)
 
+      // the index is forced, so the plan only guards the hint; the rows read show that no delivered message is read
       expect(partitions.plan).toMatch(/idx_hermes_outbox_pending_partitions/)
       expect(partitions.rows).toHaveLength(30)
       // 1,500 undelivered messages; the 58,500 delivered ones are never read

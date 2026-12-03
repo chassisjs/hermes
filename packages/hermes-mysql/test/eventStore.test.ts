@@ -2587,6 +2587,13 @@ const addProcessedStreams = async (pool: Pool, count: number, consumerName: stri
 
   try {
     await connection.query('SET SESSION cte_max_recursion_depth = ?', [count + 1])
+
+    // Positions in a row, after the open appends: `INSERT ... SELECT` would reserve them in batches and leave gaps.
+    const [[{ last }]] = await connection.query<RowDataPacket[]>(
+      'SELECT COALESCE(MAX(`global_position`), 0) AS `last` FROM `hermes_events`',
+    )
+    const base = BigInt(String(last)) + 100n
+
     await connection.query(
       `INSERT INTO \`hermes_streams\` (\`stream_id\`, \`version\`)
        WITH RECURSIVE n (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?)
@@ -2594,8 +2601,11 @@ const addProcessedStreams = async (pool: Pool, count: number, consumerName: stri
       [count],
     )
     await connection.query(
-      `INSERT INTO \`hermes_events\` (\`stream_id\`, \`stream_position\`, \`event_id\`, \`type\`, \`data\`, \`metadata\`)
-       SELECT \`stream_id\`, 1, UUID(), 'NoteAdded', '{}', '{}' FROM \`hermes_streams\` WHERE \`stream_id\` LIKE 'a-%'`,
+      `INSERT INTO \`hermes_events\`
+         (\`global_position\`, \`stream_id\`, \`stream_position\`, \`event_id\`, \`type\`, \`data\`, \`metadata\`)
+       SELECT ? + ROW_NUMBER() OVER (ORDER BY \`stream_id\`), \`stream_id\`, 1, UUID(), 'NoteAdded', '{}', '{}'
+       FROM \`hermes_streams\` WHERE \`stream_id\` LIKE 'a-%'`,
+      [base],
     )
     await connection.query(
       `INSERT INTO \`hermes_subscriptions\` (\`consumer_name\`, \`stream_id\`, \`version\`)
@@ -2718,11 +2728,11 @@ describe('A poll costs what changed, not the number of streams', () => {
       expect((await claim()).sort()).toEqual(['dead-owner', 'failing-1', 'failing-2', 'failing-3'])
       await pool.query(
         `UPDATE \`hermes_subscriptions\` SET \`owner\` = NULL, \`lease_until\` = NULL,
-           \`retry_at\` = NOW(6) + INTERVAL IF(\`stream_id\` = 'failing-1', 1, 3600) SECOND
+           \`retry_at\` = NOW(6) + INTERVAL IF(\`stream_id\` = 'failing-1', 3, 3600) SECOND
          WHERE \`stream_id\` LIKE 'failing-%'`,
       )
       await pool.query(
-        `UPDATE \`hermes_subscriptions\` SET \`owner\` = 'dead', \`lease_until\` = NOW(6) + INTERVAL 1 SECOND
+        `UPDATE \`hermes_subscriptions\` SET \`owner\` = 'dead', \`lease_until\` = NOW(6) + INTERVAL 3 SECOND
          WHERE \`stream_id\` = 'dead-owner'`,
       )
       expect(await claim()).toEqual([])
@@ -2741,7 +2751,7 @@ describe('A poll costs what changed, not the number of streams', () => {
 
       expect((await claim()).sort()).toEqual(['dead-owner', 'healthy-1', 'healthy-2', 'healthy-3'])
 
-      await setTimeout(1100)
+      await setTimeout(3100)
 
       expect((await claim()).sort()).toEqual(['dead-owner', 'failing-1', 'healthy-1', 'healthy-2', 'healthy-3'])
     })

@@ -102,7 +102,8 @@ const MaxPagesPerPoll = 10
  * The times are measured with the monotonic clock of the process (`performance.now()`).
  *
  * With `auto_increment_increment` above 1 (e.g. Group Replication in multi-primary mode), most positions are never
- * used, so the store keeps dropping missing positions and reads all the streams every `gapTimeout`.
+ * used. With more than 1000 of them missing within `gapTimeout`, the store drops some and reads all the streams again
+ * every `gapTimeout`; with fewer, an append that commits after its position expired is found by the slow pass.
  *
  * @param getPool - Returns the pool, preferably of `createPollingPool` (`READ COMMITTED`)
  * @param scope - The consumer
@@ -132,6 +133,8 @@ const createEventStorePollingStore = (
   // Where the pass over all the streams goes on. It runs page after page until it reaches the end the first time.
   let sweepAfter = ''
   let sweepingAll = true
+  // Whether another whole pass starts when the running one ends.
+  let passAgain = false
   // When the next whole pass starts: it finds the streams of the appends the store could not wait for.
   let wholePassAt: number | undefined
   let lostAt: number | undefined
@@ -243,8 +246,14 @@ const createEventStorePollingStore = (
     if (wholePassAt !== undefined && now >= wholePassAt) {
       // a position or a stream dropped during the last `gapTimeout` may still commit after this pass
       wholePassAt = lostAt !== undefined && lostAt + gapTimeout.ms > now ? lostAt + gapTimeout.ms : undefined
-      sweepingAll = true
-      sweepAfter = ''
+
+      // a running whole pass goes on, so that its last streams are reached; another one follows it
+      if (sweepingAll) {
+        passAgain = true
+      } else {
+        sweepingAll = true
+        sweepAfter = ''
+      }
     }
 
     for (let page = 0; page === 0 || sweepingAll; page++) {
@@ -263,7 +272,8 @@ const createEventStorePollingStore = (
 
       if (rows.length < MaxRowsPerStatement) {
         sweepAfter = ''
-        sweepingAll = false
+        sweepingAll = passAgain
+        passAgain = false
 
         return
       }

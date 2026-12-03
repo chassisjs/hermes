@@ -53,7 +53,7 @@ const pendingPartitionsQuery = ({ consumerName, partitionKey }: PollingStoreScop
  * Claims the free partitions whose first undelivered message is due, with `FOR UPDATE SKIP LOCKED`. It reads the first
  * undelivered message of every partition with `idx_hermes_outbox_partition`, forced: MySQL picked
  * `idx_hermes_outbox_pending` on some servers, which reads all the undelivered messages of the consumer for every
- * partition (4.6 s instead of 24 ms for 20,000 messages in 300 partitions).
+ * partition (4.6 s instead of 20 ms for 20,000 messages in 300 partitions).
  *
  * @param params - The consumer, optionally the partition, the instance that claims and the maximum number of partitions
  */
