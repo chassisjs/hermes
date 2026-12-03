@@ -182,8 +182,9 @@ type ConsumerCreationParams<Message extends JSONValue> = {
   onPoll?: (poll: PollingOutboxPoll) => void
 
   /**
-   * Deletes the messages delivered more than this long ago: when `start()` starts polling, and then every
-   * `deleteDeliveredAfter`, so a message stays at most twice as long. Without it, Hermes never deletes a message. See
+   * Deletes the messages delivered more than this long ago: when `start()` starts polling, and then
+   * `deleteDeliveredAfter` after the previous run ended, so while the consumer runs, a delivered message stays about
+   * twice as long (longer when a run fails, see `onDbError`). Without it, Hermes never deletes a message. See
    * {@link OutboxConsumer.deleteDelivered}.
    */
   deleteDeliveredAfter?: Duration
@@ -226,7 +227,8 @@ type OutboxConsumer<Message extends JSONValue> = {
 
   /**
    * Deletes the messages of the consumer delivered more than `olderThan` ago (of `partitionKey` only, when the consumer
-   * has one), 1000 at a time, by their primary keys, so it never blocks the inserts of the application. The
+   * has one), 1000 at a time, by their primary keys in `READ COMMITTED` transactions, so it never blocks the inserts of
+   * the application. The
    * undelivered messages stay, however old. It does not need `start()` and uses the pool of {@link getDbConnection},
    * e.g. for a scheduled job; `deleteDeliveredAfter` runs it while the consumer polls.
    *

@@ -50,6 +50,15 @@ import { type ConsumerCreationParams, type JSONValue, type OutboxConsumer } from
  * ```
  */
 const DefaultLagCountLimit = 10_000
+/** The longest delay of a timer of Node; a longer one fires at once. */
+const MaxTimerDelayMs = 2 ** 31 - 1
+
+/** Waits `ms`, also longer than a timer of Node can, until `signal` aborts. */
+const wait = async (ms: number, signal: AbortSignal) => {
+  for (let left = ms; left > 0 && !signal.aborted; left -= MaxTimerDelayMs) {
+    await setTimeout(Math.min(left, MaxTimerDelayMs), undefined, { signal }).catch(() => {})
+  }
+}
 
 const createOutboxConsumer = <Message extends JSONValue>(
   params: ConsumerCreationParams<Message>,
@@ -132,7 +141,7 @@ const createOutboxConsumer = <Message extends JSONValue>(
             }
           }
 
-          await setTimeout(deleteDeliveredAfter.ms, undefined, { signal: deleting.signal }).catch(() => {})
+          await wait(deleteDeliveredAfter.ms, deleting.signal)
         }
       })()
       let stopping: Promise<void> | undefined
