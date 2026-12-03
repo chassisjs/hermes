@@ -1024,12 +1024,12 @@ describe('Lag', () => {
 describe('Deleting delivered messages', () => {
   /**
    * Adds messages straight in SQL: `count` of every kind, as `<consumer>/<partition>/<kind>-<i>`. `old` were delivered
-   * an hour ago, `recent` a second ago, `pending` were never delivered (but added an hour ago).
+   * an hour ago, `recent` now, `pending` were never delivered (but added an hour ago).
    */
   const addMessages = async (pool: Pool, consumerName: string, partitionKey: string, count: number) => {
     for (const [kind, deliveredAt] of [
       ['old', 'NOW(6) - INTERVAL 1 HOUR'],
-      ['recent', 'NOW(6) - INTERVAL 1 SECOND'],
+      ['recent', 'NOW(6)'],
       ['pending', 'NULL'],
     ]) {
       await pool.query('SET SESSION cte_max_recursion_depth = ?', [count + 1])
@@ -1127,10 +1127,20 @@ describe('Deleting delivered messages', () => {
     await mysql.withDatabase(async ({ options, pool }) => {
       await migrate(pool)
 
+      await pool.query(
+        `INSERT INTO \`hermes_outbox\` (\`consumer_name\`, \`partition_key\`, \`message_id\`, \`message_type\`, \`data\`, \`delivered_at\`)
+         VALUES ('app', 'p1', 'deleted-on-start', 'Test', '{}', NOW(6) - INTERVAL 60 DAY)`,
+      )
+
       const stop = await createConsumer(options, () => {}, { deleteDeliveredAfter: Duration.ofDays(30) }).start()
 
       try {
-        await setTimeout(200)
+        // the first run is over once it deleted its only message
+        for (const deadline = Date.now() + 10_000; (await messageIds(pool)).length && Date.now() < deadline;) {
+          await setTimeout(20)
+        }
+
+        expect(await messageIds(pool)).toEqual([])
         await pool.query(
           `INSERT INTO \`hermes_outbox\` (\`consumer_name\`, \`partition_key\`, \`message_id\`, \`message_type\`, \`data\`, \`delivered_at\`)
            VALUES ('app', 'p1', 'very-old', 'Test', '{}', NOW(6) - INTERVAL 60 DAY)`,
@@ -1149,7 +1159,7 @@ describe('Deleting delivered messages', () => {
       await migrate(pool)
       await addMessages(pool, 'app', 'p1', 2)
 
-      const deleteDeliveredAfter = Duration.ofSeconds(2)
+      const deleteDeliveredAfter = Duration.ofSeconds(3)
       // publishing fails and is retried only after the test, so the pending messages stay undelivered
       const stop = await createConsumer(
         options,
@@ -1171,7 +1181,7 @@ describe('Deleting delivered messages', () => {
 
       try {
         await waitFor('app/p1/pending-1,app/p1/pending-2,app/p1/recent-1,app/p1/recent-2')
-        // the recent ones are 1 second old: older than 2 seconds at the next run, 2 seconds later
+        // the recent ones are younger than 3 seconds at the first run, and older at the next one, 3 seconds after it
         await waitFor('app/p1/pending-1,app/p1/pending-2')
         // the undelivered ones stay, however old, also after more runs
         await setTimeout(deleteDeliveredAfter.ms * 2)
