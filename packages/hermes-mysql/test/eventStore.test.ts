@@ -22,8 +22,10 @@ import {
   migrate,
   projectionTable,
 } from '../src/index.js'
-import { changedStreamsQuery } from '../src/eventStoreSql.js'
+import { createEventStorePollingStore } from '../src/createEventStorePollingStore.js'
+import { changedStreamsQuery, newEventsQuery, streamsPageQuery, streamsToCheckQuery } from '../src/eventStoreSql.js'
 import { createMySql } from './mysql.js'
+import { measure } from './reads.js'
 import {
   complete,
   completed,
@@ -2572,6 +2574,162 @@ describe('Mutex, cancellation', () => {
       setTimeout(50).then(() => controller.abort())
 
       await expect(waiting).rejects.toMatchObject({ name: 'AbortError' })
+    })
+  })
+})
+
+/**
+ * Adds `count` streams (`a-0001`, ...) with one event each, all processed by `consumerName`, straight in SQL, so that
+ * a test has many streams fast.
+ */
+const addProcessedStreams = async (pool: Pool, count: number, consumerName: string) => {
+  const connection = await pool.getConnection()
+
+  try {
+    await connection.query('SET SESSION cte_max_recursion_depth = ?', [count + 1])
+    await connection.query(
+      `INSERT INTO \`hermes_streams\` (\`stream_id\`, \`version\`)
+       WITH RECURSIVE n (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?)
+       SELECT CONCAT('a-', LPAD(i, 4, '0')), 1 FROM n`,
+      [count],
+    )
+    await connection.query(
+      `INSERT INTO \`hermes_events\` (\`stream_id\`, \`stream_position\`, \`event_id\`, \`type\`, \`data\`, \`metadata\`)
+       SELECT \`stream_id\`, 1, UUID(), 'NoteAdded', '{}', '{}' FROM \`hermes_streams\` WHERE \`stream_id\` LIKE 'a-%'`,
+    )
+    await connection.query(
+      `INSERT INTO \`hermes_subscriptions\` (\`consumer_name\`, \`stream_id\`, \`version\`)
+       SELECT ?, \`stream_id\`, 1 FROM \`hermes_streams\` WHERE \`stream_id\` LIKE 'a-%'`,
+      [consumerName],
+    )
+    await connection.query('ANALYZE TABLE `hermes_streams`, `hermes_events`, `hermes_subscriptions`')
+  } finally {
+    connection.release()
+  }
+}
+
+describe('A poll costs what changed, not the number of streams', () => {
+  test('reads the new events, checks their streams and pages the streams by primary keys', async () => {
+    await mysql.withDatabase(async ({ pool }) => {
+      const eventStore = await setUp(pool)
+
+      await addProcessedStreams(pool, 3000, 'relay')
+
+      const [{ last }] = await select<{ last: string }>(
+        pool,
+        'SELECT MAX(`global_position`) AS `last` FROM `hermes_events`',
+      )
+      const changed = ['b-1', 'b-2', 'b-3', 'a-0007', 'a-2999']
+
+      for (const streamId of changed) {
+        await eventStore.appendToStream<SchedulingEvent>(streamId, [note('x')])
+      }
+
+      const newEvents = newEventsQuery({ after: String(last), limit: 1000 })
+      const read = await measure(pool, newEvents.text, newEvents.params)
+
+      expect(read.plan).toMatch(/range scan on hermes_events using PRIMARY/i)
+      expect(read.rows.map((row) => row.stream_id)).toEqual(changed)
+      expect(read.rowsRead).toBeLessThan(20)
+
+      const check = streamsToCheckQuery({ consumerName: 'relay', owner: 'me', streamIds: changed })
+      const checked = await measure(pool, check.text, check.params)
+
+      expect(checked.plan).not.toMatch(/table scan/i)
+      expect(checked.plan).toMatch(/s using PRIMARY/)
+      expect(checked.plan).toMatch(/sub using PRIMARY/)
+      expect(checked.rows.filter((row) => Number(row.changed) === 1)).toHaveLength(5)
+      expect(checked.rowsRead).toBeLessThan(30)
+
+      const page = streamsPageQuery({ consumerName: 'relay', after: 'a-1000', limit: 100 })
+      const paged = await measure(pool, page.text, page.params)
+
+      expect(paged.plan).toMatch(/range scan on hermes_streams using PRIMARY/i)
+      expect(paged.rows.map((row) => row.stream_id)).toEqual(
+        Array.from({ length: 100 }, (_, i) => `a-${String(1001 + i).padStart(4, '0')}`),
+      )
+      expect(paged.rowsRead).toBeLessThan(400)
+
+      // the query of the earlier versions reads every subscription, which is what the new ones avoid
+      const old = changedStreamsQuery({ consumerName: 'relay', limit: 100 })
+      const before = await measure(pool, old.text, old.params)
+
+      expect(before.rowsRead).toBeGreaterThan(3000)
+    })
+  })
+
+  test('an append that commits after a later one is found by its missing position, before the pass over all the streams', async () => {
+    const pollsUntilFound = async (gapTimeout: Duration) => {
+      let found = Infinity
+
+      await mysql.withDatabase(async ({ pool }) => {
+        const eventStore = await setUp(pool)
+        const store = createEventStorePollingStore(() => pool, { consumerName: 'relay', gapTimeout })
+        const claim = () => store.claimPartitions({ owner: 'me', lease: Duration.ofSeconds(30), limit: 10 })
+
+        await addProcessedStreams(pool, 2500, 'relay')
+        expect(await claim()).toEqual([])
+
+        const late = await pool.getConnection()
+
+        try {
+          await late.beginTransaction()
+          await eventStore.appendToStream<SchedulingEvent>('z-late', [note('late')], { tx: late })
+          await eventStore.appendToStream<SchedulingEvent>('b-early', [note('early')])
+
+          expect(await claim()).toEqual(['b-early'])
+          await late.commit()
+        } finally {
+          late.release()
+        }
+
+        for (let poll = 1; poll <= 5; poll++) {
+          await setTimeout(5)
+
+          if ((await claim()).includes('z-late')) {
+            found = poll
+
+            return
+          }
+        }
+      })
+
+      return found
+    }
+
+    // the pass over all the streams reads 1000 of them per poll: `a-0001`–`a-1000` with `b-early`, then `a-1001`–`a-2000`,
+    // so it finds `z-late` only in the second poll after the commit
+    expect(await pollsUntilFound(Duration.ofMinutes(5))).toBe(1)
+    expect(await pollsUntilFound(Duration.ofMiliseconds(0))).toBe(2)
+  })
+
+  test('a processed stream is released at the next poll, so no stream keeps its owner', async () => {
+    await mysql.withDatabase(async ({ pool, options }) => {
+      const eventStore = await setUp(pool)
+      const published: string[] = []
+      const stop = await createEventStoreConsumer<SchedulingEvent>({
+        getOptions: () => options,
+        consumerName: 'relay',
+        publish: (event) => void published.push(event.streamId),
+        pollInterval: Duration.ofMiliseconds(20),
+      }).start()
+      const owned = () => count(pool, 'SELECT COUNT(*) AS n FROM `hermes_subscriptions` WHERE `owner` IS NOT NULL')
+
+      try {
+        for (let i = 0; i < 5; i++) {
+          await eventStore.appendToStream<SchedulingEvent>(`task-${i}`, [note('a')])
+        }
+
+        await waitUntil(() => published.length === 5)
+        await waitUntil(async () => (await owned()) === 0)
+
+        await eventStore.appendToStream<SchedulingEvent>('task-0', [note('b')])
+        await waitUntil(() => published.length === 6)
+      } finally {
+        await stop()
+      }
+
+      expect(await owned()).toBe(0)
     })
   })
 })

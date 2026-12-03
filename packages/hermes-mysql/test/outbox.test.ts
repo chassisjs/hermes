@@ -15,9 +15,10 @@ import {
   migrate,
   type OutboxConsumer,
 } from '../src/index.js'
-import { pendingPartitionsQuery } from '../src/createPollingStore.js'
+import { claimPartitionsQuery, pendingPartitionsQuery } from '../src/createPollingStore.js'
 import { migrationLockName } from '../src/migrate.js'
 import { createMySql } from './mysql.js'
+import { measure } from './reads.js'
 
 jest.setTimeout(Duration.ofMinutes(5).ms)
 
@@ -675,6 +676,39 @@ describe('Review fixes', () => {
         /index skip scan for (deduplication|grouping) on m using idx_hermes_outbox_pending_partitions/i,
       )
       expect(rows).toHaveLength(200)
+    })
+  })
+
+  test('the claim reads the first undelivered message of a partition from its own index, not all the undelivered messages', async () => {
+    await mysql.withDatabase(async ({ pool }) => {
+      await migrate(pool)
+      await pool.query('SET SESSION cte_max_recursion_depth = 2000')
+      await pool.query(
+        `INSERT INTO \`hermes_outbox\` (\`consumer_name\`, \`partition_key\`, \`message_id\`, \`message_type\`, \`data\`, \`delivered_at\`)
+         WITH RECURSIVE n (i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 1999)
+         SELECT 'app', CONCAT('p', LPAD(p.i, 2, '0')), CONCAT('m', p.i, '-', m.i), 'Test', '{}', IF(m.i < 1950, NOW(6), NULL)
+         FROM n p CROSS JOIN n m WHERE p.i < 30`,
+      )
+      await pool.query(
+        "INSERT INTO `hermes_outbox_partition` (`consumer_name`, `partition_key`) SELECT DISTINCT 'app', `partition_key` FROM `hermes_outbox`",
+      )
+      await pool.query('ANALYZE TABLE `hermes_outbox`, `hermes_outbox_partition`')
+
+      const pending = pendingPartitionsQuery({ consumerName: 'app' })
+      const partitions = await measure(pool, pending.text, pending.params)
+
+      expect(partitions.plan).toMatch(/idx_hermes_outbox_pending_partitions/)
+      expect(partitions.rows).toHaveLength(30)
+      // 1,500 undelivered messages; the 58,500 delivered ones are never read
+      expect(partitions.rowsRead).toBeLessThan(1600)
+
+      const claim = claimPartitionsQuery({ consumerName: 'app', owner: 'me', limit: 10 })
+      const claimed = await measure(pool, claim.text, claim.params)
+
+      expect(claimed.plan).toMatch(/lookup on m using idx_hermes_outbox_partition/)
+      expect(claimed.rows).toHaveLength(10)
+      // 50 undelivered messages per partition; with idx_hermes_outbox_pending it would be 1,500 per partition
+      expect(claimed.rowsRead).toBeLessThan(30 * 50 + 200)
     })
   })
 

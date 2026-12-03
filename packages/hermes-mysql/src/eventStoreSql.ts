@@ -128,6 +128,8 @@ const eventStoreMigrations = [
  * @param params.limit - The maximum number of streams
  * @param params.owner - The instance that claims; the streams it already claims are included
  * @param params.after - Only the streams after this one, in the order of their ids
+ * @deprecated The consumers no longer use it, because its cost grows with the number of streams: they read the new
+ * events by `global_position` ({@link newEventsQuery}) and check those streams ({@link streamsToCheckQuery}).
  */
 const changedStreamsQuery = (params: { consumerName: string; limit: number; owner?: string; after?: string }) => ({
   text: `SELECT sub.\`stream_id\`
@@ -147,6 +149,63 @@ const changedStreamsQuery = (params: { consumerName: string; limit: number; owne
   ] as unknown[],
 })
 
+/**
+ * The events after `after`, by a range of the primary key of `hermes_events`, in the order of their positions.
+ *
+ * @param params.after - The last `global_position` read
+ * @param params.limit - The maximum number of events
+ */
+const newEventsQuery = (params: { after: string; limit: number }) => ({
+  text: `SELECT \`global_position\`, \`stream_id\` FROM \`${EventsTable}\`
+    WHERE \`global_position\` > ?
+    ORDER BY \`global_position\`
+    LIMIT ?`,
+  params: [params.after, params.limit] as unknown[],
+})
+
+/**
+ * Checks the given streams for a consumer, by their primary keys: whether the consumer has no row for the stream yet
+ * (`is_new`), whether the stream has events it has not processed (`changed`), and whether `owner` can claim it now
+ * (`is_free`: not claimed by another instance, or the claim expired, and not waiting for a retry).
+ *
+ * @param params.consumerName - The consumer
+ * @param params.owner - The instance that claims
+ * @param params.streamIds - The streams, at most 1000
+ */
+const streamsToCheckQuery = (params: { consumerName: string; owner: string; streamIds: string[] }) => ({
+  text: `SELECT s.\`stream_id\`,
+      sub.\`stream_id\` IS NULL AS is_new,
+      sub.\`stream_id\` IS NULL OR s.\`version\` > sub.\`version\` AS changed,
+      (sub.\`owner\` = ? OR sub.\`lease_until\` IS NULL OR sub.\`lease_until\` < NOW(6))
+        AND (sub.\`retry_at\` IS NULL OR sub.\`retry_at\` <= NOW(6)) AS is_free
+    FROM \`${StreamsTable}\` s
+    LEFT JOIN \`${SubscriptionsTable}\` sub ON sub.\`consumer_name\` = ? AND sub.\`stream_id\` = s.\`stream_id\`
+    WHERE s.\`stream_id\` IN (?) AND s.\`version\` > 0`,
+  params: [params.owner, params.consumerName, params.streamIds] as unknown[],
+})
+
+/**
+ * A page of the pass over all the streams: the next `limit` streams after `after`, in the order of their ids, by a
+ * range of the primary key of `hermes_streams`, and whether each one has events that the consumer has not processed.
+ * Its cost depends on `limit`, not on the number of streams.
+ *
+ * @param params.consumerName - The consumer
+ * @param params.after - The last stream of the previous page (`''` for the first page)
+ * @param params.limit - The number of streams in a page
+ */
+const streamsPageQuery = (params: { consumerName: string; after: string; limit: number }) => ({
+  text: `SELECT s.\`stream_id\`, sub.\`stream_id\` IS NULL OR s.\`version\` > sub.\`version\` AS changed
+    FROM (
+      SELECT \`stream_id\`, \`version\` FROM \`${StreamsTable}\`
+      WHERE \`stream_id\` > ? AND \`version\` > 0
+      ORDER BY \`stream_id\`
+      LIMIT ?
+    ) s
+    LEFT JOIN \`${SubscriptionsTable}\` sub ON sub.\`consumer_name\` = ? AND sub.\`stream_id\` = s.\`stream_id\`
+    ORDER BY s.\`stream_id\``,
+  params: [params.after, params.limit, params.consumerName] as unknown[],
+})
+
 export {
   changedStreamsQuery,
   DeadLettersTable,
@@ -155,9 +214,12 @@ export {
   EventsTable,
   EventStoreMigrationTable,
   eventStoreMigrations,
+  newEventsQuery,
   ProjectionsTable,
   ProjectionVersionsTable,
   StartedMarker,
+  streamsPageQuery,
   StreamsTable,
+  streamsToCheckQuery,
   SubscriptionsTable,
 }
