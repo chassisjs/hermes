@@ -40,8 +40,8 @@ type EventStorePollingStoreScope = {
    */
   gapTimeout?: Duration
   /**
-   * The most streams with events to process that a store keeps in memory to check. While it has more, a poll reads
-   * only one page of new events and one page of the pass over all the streams, and with ten times more none; nothing
+   * The most streams with events to process that a store keeps in memory to check. With that many, a poll reads
+   * only one page of new events and one page of the pass over all the streams, and with ten times as many none; nothing
    * is lost, they are read later. The streams that wait for a retry or are claimed by another instance are kept apart
    * and do not count.
    *
@@ -96,8 +96,8 @@ const MaxPagesPerPoll = 10
  * The version of a stream changes in the same transaction as its events, so a consumer sees a version only together
  * with all the events up to it: an append that commits after a later one is not skipped.
  *
- * While it has `maxPendingStreams` streams to check, a poll reads only one page of new events and one page of the pass
- * over all the streams, so that the other streams still get their turn; with ten times more, none. A stream claimed by
+ * With `maxPendingStreams` streams to check, a poll reads only one page of new events and one page of the pass over
+ * all the streams, so that the other streams still get their turn; with ten times as many, none. A stream claimed by
  * another instance is checked again when that claim expires (at most `lease`), or at once when it gets new events.
  * The times are measured with the monotonic clock of the process (`performance.now()`).
  *
