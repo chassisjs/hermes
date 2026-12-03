@@ -139,26 +139,27 @@ The tables:
 
 ## Configuration options
 
-| Option            | Default                       | Description                                                        |
-| ----------------- | ----------------------------- | ------------------------------------------------------------------ |
-| `getOptions`      | (required)                    | The options of the `mysql2` pool                                   |
-| `publish`         | (required)                    | Publishes a message. Throw to retry it                             |
-| `consumerName`    | (required)                    | The name of the consumer, at most 250 characters                   |
-| `partitionKey`    | all partitions                | Publish only this partition                                        |
-| `ordering`        | `'partition'`                 | `'partition'` or `'none'`                                          |
-| `pollInterval`    | 1 second                      | The wait between polls when there was nothing more to publish      |
-| `batchSize`       | 100                           | The maximum number of messages of a partition per poll             |
-| `maxPartitions`   | 10                            | The maximum number of partitions an instance publishes at once     |
-| `lease`           | 30 seconds                    | How long a claim lasts                                             |
-| `retry`           | `useExponentialRetryPolicy()` | The wait before the next attempt of a failed message               |
-| `migrate`         | `true`                        | Whether `start()` runs the migrations                              |
-| `onFailedPublish` |                               | Called when a message cannot be published                          |
-| `onDbError`       |                               | Called when a query fails. Hermes tries again after `pollInterval` |
-| `onPoll`          |                               | Called after every poll, see [Observability](../observability.md)  |
+| Option                 | Default                       | Description                                                                              |
+| ---------------------- | ----------------------------- | ---------------------------------------------------------------------------------------- |
+| `getOptions`           | (required)                    | The options of the `mysql2` pool                                                         |
+| `publish`              | (required)                    | Publishes a message. Throw to retry it                                                   |
+| `consumerName`         | (required)                    | The name of the consumer, at most 250 characters                                         |
+| `partitionKey`         | all partitions                | Publish only this partition                                                              |
+| `ordering`             | `'partition'`                 | `'partition'` or `'none'`                                                                |
+| `pollInterval`         | 1 second                      | The wait between polls when there was nothing more to publish                            |
+| `batchSize`            | 100                           | The maximum number of messages of a partition per poll                                   |
+| `maxPartitions`        | 10                            | The maximum number of partitions an instance publishes at once                           |
+| `lease`                | 30 seconds                    | How long a claim lasts                                                                   |
+| `retry`                | `useExponentialRetryPolicy()` | The wait before the next attempt of a failed message                                     |
+| `migrate`              | `true`                        | Whether `start()` runs the migrations                                                    |
+| `onFailedPublish`      |                               | Called when a message cannot be published                                                |
+| `onDbError`            |                               | Called when a query fails. Hermes tries again after `pollInterval`                       |
+| `onPoll`               |                               | Called after every poll, see [Observability](../observability.md)                        |
+| `deleteDeliveredAfter` |                               | Delete the messages delivered more than this long ago, on start and then every this long |
 
 ## Limitations
 
 - **Polling adds latency** of up to `pollInterval`, and every poll runs queries even when there are no messages.
-- **Delivered messages stay in `hermes_outbox`**, with `delivered_at` set. Delete the old ones yourself, e.g. `DELETE FROM hermes_outbox WHERE delivered_at < NOW() - INTERVAL 7 DAY LIMIT 10000` in a scheduled job.
+- **Delivered messages stay in `hermes_outbox`**, with `delivered_at` set, unless you set `deleteDeliveredAfter` (e.g. `Duration.ofHours(8)`): then the consumer deletes the messages delivered more than that long ago when it starts and then every `deleteDeliveredAfter`, 1000 at a time and by their primary keys, so it does not block the inserts of your application. A scheduled job can call `outbox.deleteDelivered({ olderThan })` instead. Undelivered messages are never deleted.
 - **MySQL 8.0 or newer** is needed for `FOR UPDATE SKIP LOCKED`. The claims run in `READ COMMITTED` transactions, so they do not lock the gaps between rows and do not block the inserts of your application.
 - **The order is the order of the positions**, which is the order of the inserts, not of the commits. Messages of transactions that run at the same time can be published in any order. Messages of a transaction that started after another one committed are published after its messages.

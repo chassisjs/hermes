@@ -3,6 +3,14 @@
 All notable changes to this project will be documented in this file.
 See [Conventional Commits](https://conventionalcommits.org) for commit guidelines.
 
+# Unreleased
+
+### Features
+
+- `deleteDeliveredAfter` of `createOutboxConsumer` deletes the messages delivered more than that long ago: when `start()` starts polling, and then every `deleteDeliveredAfter` (e.g. `Duration.ofHours(8)`), so a delivered message stays at most twice as long. Without it, Hermes still never deletes a message.
+- `outbox.deleteDelivered({ olderThan })` does the same once, e.g. in a scheduled job, without `start()`.
+- Both delete 1000 messages at a time: they find them with a plain `SELECT` on `idx_hermes_outbox_pending` (`idx_hermes_outbox_partition` for a consumer with `partitionKey`), which locks nothing and reads only the messages to delete (0.4 ms per 1000 of 300,000 delivered messages), and delete them by their primary keys, so they never lock a gap or wait for the inserts of the application. Undelivered messages stay, however old.
+
 # [1.0.0-alpha.31](https://github.com/chassisjs/hermes/compare/v1.0.0-alpha.30...v1.0.0-alpha.31) (2026-12-03)
 
 ### Performance Improvements

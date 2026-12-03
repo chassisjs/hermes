@@ -6,7 +6,7 @@ import {
   type PollingOutboxLagStore,
 } from '@chassisjs/hermes'
 import { type Pool, type ResultSetHeader, type RowDataPacket } from 'mysql2/promise'
-import { inTransaction, OutboxTable, PartitionTable, retryOnLockWaitTimeout } from './sql.js'
+import { inTransaction, MaxRowsPerStatement, OutboxTable, PartitionTable, retryOnLockWaitTimeout } from './sql.js'
 
 type OutboxRow<Message> = RowDataPacket & {
   position: string | number
@@ -365,4 +365,81 @@ const createPollingStore = <Message>(
   }
 }
 
-export { claimPartitionsQuery, createPollingStore, pendingPartitionsQuery, type PollingStoreScope }
+/**
+ * Finds up to `limit` messages of the consumer (and of its partition, when it has one) delivered more than `olderThan`
+ * ago, the oldest first, by a range of `idx_hermes_outbox_pending` (`consumer_name`, `delivered_at`, `position`), or of
+ * `idx_hermes_outbox_partition` for a partition. Both cover the query, and the undelivered messages (`delivered_at`
+ * `NULL`) are outside the range, so it reads only the messages it returns.
+ *
+ * @param params - The consumer, optionally the partition, the age and the maximum number of messages
+ */
+const deliveredMessagesQuery = ({
+  consumerName,
+  partitionKey,
+  olderThan,
+  limit,
+}: PollingStoreScope & { olderThan: Duration; limit: number }) => ({
+  text: `SELECT m.\`position\` FROM \`${OutboxTable}\` m FORCE INDEX (\`${
+    partitionKey === undefined ? 'idx_hermes_outbox_pending' : 'idx_hermes_outbox_partition'
+  }\`)
+    WHERE m.\`consumer_name\` = ?${partitionKey === undefined ? '' : ' AND m.`partition_key` = ?'}
+      AND m.\`delivered_at\` < DATE_SUB(NOW(6), INTERVAL ? MICROSECOND)
+    ORDER BY m.\`delivered_at\`
+    LIMIT ?`,
+  params: [
+    ...(partitionKey === undefined ? [consumerName] : [consumerName, partitionKey]),
+    microseconds(olderThan),
+    limit,
+  ] as unknown[],
+})
+
+/**
+ * Deletes the messages of the consumer (and of its partition, when it has one) delivered more than `olderThan` ago,
+ * 1000 at a time: it finds them with a plain `SELECT` ({@link deliveredMessagesQuery}), which locks nothing, and
+ * deletes them by their primary key, so it never locks a gap or waits for the inserts of the application.
+ *
+ * @param pool - A `mysql2` pool
+ * @param scope - The consumer and, optionally, the partition
+ * @param olderThan - How long ago the messages were delivered, at least
+ * @param signal - Stops between two batches when it aborts
+ * @returns The number of deleted messages
+ */
+const deleteDeliveredMessages = async (
+  pool: Pool,
+  scope: PollingStoreScope,
+  olderThan: Duration,
+  signal?: AbortSignal,
+) => {
+  let deleted = 0
+
+  while (!signal?.aborted) {
+    const { text, params } = deliveredMessagesQuery({ ...scope, olderThan, limit: MaxRowsPerStatement })
+    const [rows] = await pool.query<RowDataPacket[]>(text, params)
+
+    if (rows.length) {
+      const [result] = await retryOnLockWaitTimeout(() =>
+        pool.query<ResultSetHeader>(
+          `DELETE FROM \`${OutboxTable}\` WHERE \`position\` IN (?) AND \`delivered_at\` IS NOT NULL`,
+          [rows.map(({ position }) => String(position))],
+        ),
+      )
+
+      deleted += result.affectedRows
+    }
+
+    if (rows.length < MaxRowsPerStatement) {
+      break
+    }
+  }
+
+  return deleted
+}
+
+export {
+  claimPartitionsQuery,
+  createPollingStore,
+  deleteDeliveredMessages,
+  deliveredMessagesQuery,
+  pendingPartitionsQuery,
+  type PollingStoreScope,
+}
