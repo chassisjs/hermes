@@ -27,11 +27,20 @@ type EventStorePollingStoreScope = {
   /**
    * How long a poll waits for a missing `global_position` of `hermes_events`: the position of an append that has not
    * committed yet (or was rolled back). Set it longer than the longest transaction that appends. An append that
-   * commits later is still found by the slow pass over all the streams, only later.
+   * commits later is still found, by the pass over all the streams that follows `gapTimeout` after the start of the
+   * store or after it lost track of some missing positions, or by the slow pass that goes on all the time.
    *
    * @defaultValue 5 minutes
    */
   gapTimeout?: Duration
+  /**
+   * The most streams with events to process that a store keeps in memory to check. A poll reads no new events and no
+   * page of the pass over all the streams while it has more; they are read once it processed some. The streams that
+   * wait for a retry or are claimed by another instance are kept apart and do not count.
+   *
+   * @defaultValue `10000`
+   */
+  maxPendingStreams?: number
 }
 
 type EventStorePollingStore = PartitionClaimingStore<RecordedEvent> & {
@@ -41,11 +50,14 @@ type EventStorePollingStore = PartitionClaimingStore<RecordedEvent> & {
 
 const microseconds = (duration: Duration) => Math.round(duration.ms * 1000)
 
-/** The most streams a store keeps to check; a poll reads no new events while it has more. */
-const MaxPendingStreams = 10 * MaxRowsPerStatement
+/**
+ * The most streams a store keeps that wait for a retry or for the claim of another instance to expire. The streams
+ * over it are left to the pass over all the streams that follows `gapTimeout` later.
+ */
+const MaxWaitingStreams = 100 * MaxRowsPerStatement
 /**
  * The most missing positions a store waits for (one lookup of 1000 positions per poll). It keeps the newest ones; the
- * older ones are left to the pass over all the streams.
+ * older ones are left to the pass over all the streams that follows `gapTimeout` later.
  */
 const MaxGaps = MaxRowsPerStatement
 
@@ -61,10 +73,12 @@ const MaxGaps = MaxRowsPerStatement
  * - the new events, by a range of the primary key of `hermes_events` (`global_position`) after the last one it read.
  *   A missing position is an append that has not committed yet (positions are taken when the statement runs, not when
  *   the transaction commits), so the poll looks it up again until it shows up or `gapTimeout` passes;
- * - a pass over all the streams in the order of their ids: at once on the first poll, then one page of
- *   1000 streams per poll, so that a stream missed above (e.g. after a longer transaction) is found eventually;
- * - the streams it found before and that still have events to process: e.g. waiting for a retry or claimed by
- *   another instance. It keeps them in memory, until they are processed, whoever processes them.
+ * - a pass over all the streams in the order of their ids, whole on the first poll and again `gapTimeout` later (for
+ *   the appends that were open when the store started, or when it lost track of some missing positions), and else one
+ *   page of 1000 streams per poll, so that a stream missed above (e.g. after a longer transaction) is found eventually;
+ * - the streams it found before and that still have events to process. It keeps them in memory until they are
+ *   processed, whoever processes them. The ones that wait for a retry or for the claim of another instance to expire
+ *   are kept apart, and checked again only when their time comes.
  *
  * It checks those streams by their primary keys, registers the new ones in `hermes_subscriptions`, and claims the
  * changed ones with `FOR UPDATE SKIP LOCKED`. The streams it claimed in the previous poll and does not claim again are
@@ -82,23 +96,44 @@ const createEventStorePollingStore = (
 ): EventStorePollingStore => {
   const { consumerName } = scope
   const gapTimeout = scope.gapTimeout ?? Duration.ofMinutes(5)
+  const maxPendingStreams = scope.maxPendingStreams ?? 10 * MaxRowsPerStatement
   // The streams to check, in the order they were found. A stream it claims goes to the end.
   const pending = new Set<string>()
+  // The streams that wait for a retry or for the claim of another instance to expire, with the time to check them.
+  const waiting = new Map<string, number>()
   // The missing positions up to `readUpTo`, with the time they were found missing.
   const gaps = new Map<bigint, number>()
   let readUpTo: bigint | undefined
   // Where the pass over all the streams goes on. It runs page after page until it reaches the end the first time.
   let sweepAfter = ''
   let sweepingAll = true
+  // When the next whole pass starts: it finds the streams of the appends the store could not wait for.
+  let wholePassAt: number | undefined
   let claimed: string[] = []
+
+  const lostTrack = (now: number) => {
+    wholePassAt ??= now + gapTimeout.ms
+  }
+
+  const found = (streamId: string) => {
+    if (!waiting.has(streamId)) {
+      pending.add(streamId)
+    }
+  }
 
   // Keeps the newest missing positions: the oldest ones are the likeliest to be rolled back for good.
   const addGaps = (after: bigint, before: bigint, now: number) => {
-    const from = before - after > BigInt(MaxGaps) ? before - BigInt(MaxGaps) : after + 1n
+    let from = after + 1n
+
+    if (before - from > BigInt(MaxGaps)) {
+      from = before - BigInt(MaxGaps)
+      lostTrack(now)
+    }
 
     for (let position = from; position < before; position++) {
       if (gaps.size >= MaxGaps) {
         gaps.delete(gaps.keys().next().value!)
+        lostTrack(now)
       }
 
       gaps.set(position, now)
@@ -115,6 +150,8 @@ const createEventStorePollingStore = (
 
     positions.forEach((position, i) => i > 0 && addGaps(positions[i - 1], position, now))
     readUpTo = positions.length ? positions[positions.length - 1] : 0n
+    // the appends still open now may hold positions before these
+    lostTrack(now)
   }
 
   const readGaps = async (pool: Pool) => {
@@ -131,18 +168,18 @@ const createEventStorePollingStore = (
     for (let i = 0; i < missing.length; i += MaxRowsPerStatement) {
       const [rows] = await pool.query<RowDataPacket[]>(
         `SELECT \`global_position\`, \`stream_id\` FROM \`${EventsTable}\` WHERE \`global_position\` IN (?)`,
-        [missing.slice(i, i + MaxRowsPerStatement).map(String)],
+        [missing.slice(i, i + MaxRowsPerStatement)],
       )
 
       for (const row of rows) {
         gaps.delete(BigInt(String(row.global_position)))
-        pending.add(String(row.stream_id))
+        found(String(row.stream_id))
       }
     }
   }
 
   const readNewEvents = async (pool: Pool) => {
-    while (readUpTo !== undefined && pending.size < MaxPendingStreams) {
+    while (readUpTo !== undefined && pending.size < maxPendingStreams) {
       const { text, params } = newEventsQuery({ after: String(readUpTo), limit: MaxRowsPerStatement })
       const [rows] = await pool.query<RowDataPacket[]>(text, params)
       const now = Date.now()
@@ -152,7 +189,7 @@ const createEventStorePollingStore = (
 
         addGaps(readUpTo, position, now)
         readUpTo = position
-        pending.add(String(row.stream_id))
+        found(String(row.stream_id))
       }
 
       if (rows.length < MaxRowsPerStatement) {
@@ -162,8 +199,14 @@ const createEventStorePollingStore = (
   }
 
   const sweep = async (pool: Pool) => {
+    if (wholePassAt !== undefined && Date.now() >= wholePassAt) {
+      wholePassAt = undefined
+      sweepingAll = true
+      sweepAfter = ''
+    }
+
     do {
-      if (pending.size >= MaxPendingStreams) {
+      if (pending.size >= maxPendingStreams) {
         return
       }
 
@@ -172,7 +215,7 @@ const createEventStorePollingStore = (
 
       for (const row of rows) {
         if (Number(row.changed) === 1) {
-          pending.add(String(row.stream_id))
+          found(String(row.stream_id))
         }
       }
 
@@ -187,13 +230,25 @@ const createEventStorePollingStore = (
     } while (sweepingAll)
   }
 
+  const wakeWaiting = () => {
+    const now = Date.now()
+
+    for (const [streamId, at] of waiting) {
+      if (at <= now) {
+        waiting.delete(streamId)
+        pending.add(streamId)
+      }
+    }
+  }
+
   // Checks the pending streams from the oldest, until it has `limit` streams to claim: registers the new ones, forgets
-  // the processed ones and moves the ones to claim to the end, so that a busy stream does not starve the others.
+  // the processed ones, puts aside the ones that have to wait, and moves the ones to claim to the end, so that a busy
+  // stream does not starve the others.
   const findChanged = async (pool: Pool, owner: string, limit: number) => {
-    const found: string[] = []
+    const toClaim: string[] = []
     const toCheck = [...pending]
 
-    for (let i = 0; i < toCheck.length && found.length < limit; i += MaxRowsPerStatement) {
+    for (let i = 0; i < toCheck.length && toClaim.length < limit; i += MaxRowsPerStatement) {
       const chunk = toCheck.slice(i, i + MaxRowsPerStatement)
       const { text, params } = streamsToCheckQuery({ consumerName, owner, streamIds: chunk })
       const [rows] = await pool.query<RowDataPacket[]>(text, params)
@@ -206,20 +261,31 @@ const createEventStorePollingStore = (
         ])
       }
 
+      const now = Date.now()
+
       for (const streamId of chunk) {
         const row = byId.get(streamId)
+        const waitMs = row && Number(row.is_new) !== 1 ? Number(row.wait_us) / 1000 : 0
 
         if (!row || Number(row.changed) !== 1) {
           pending.delete(streamId)
-        } else if ((Number(row.is_new) === 1 || Number(row.is_free) === 1) && found.length < limit) {
-          found.push(streamId)
+        } else if (waitMs > 0) {
+          pending.delete(streamId)
+
+          if (waiting.size < MaxWaitingStreams) {
+            waiting.set(streamId, now + waitMs)
+          } else {
+            lostTrack(now)
+          }
+        } else if (toClaim.length < limit) {
+          toClaim.push(streamId)
           pending.delete(streamId)
           pending.add(streamId)
         }
       }
     }
 
-    return found
+    return toClaim
   }
 
   const release = async (pool: Pool, owner: string, streamIds: string[]) => {
@@ -283,6 +349,7 @@ const createEventStorePollingStore = (
         await startReading(pool)
       }
 
+      wakeWaiting()
       await readGaps(pool)
       await readNewEvents(pool)
       await sweep(pool)
