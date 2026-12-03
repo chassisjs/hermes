@@ -180,6 +180,13 @@ type ConsumerCreationParams<Message extends JSONValue> = {
    * histograms of a metrics library. An error it throws is ignored.
    */
   onPoll?: (poll: PollingOutboxPoll) => void
+
+  /**
+   * Deletes the messages delivered more than this long ago: when `start()` starts polling, and then every
+   * `deleteDeliveredAfter`, so a message stays at most twice as long. Without it, Hermes never deletes a message. See
+   * {@link OutboxConsumer.deleteDelivered}.
+   */
+  deleteDeliveredAfter?: Duration
 }
 
 type OutboxConsumer<Message extends JSONValue> = {
@@ -216,6 +223,17 @@ type OutboxConsumer<Message extends JSONValue> = {
    * @param options.countLimit - Count at most this many undelivered messages (default: `10000`)
    */
   getLag(options?: { countLimit?: number }): Promise<PollingOutboxLag>
+
+  /**
+   * Deletes the messages of the consumer delivered more than `olderThan` ago (of `partitionKey` only, when the consumer
+   * has one), 1000 at a time, by their primary keys, so it never blocks the inserts of the application. The
+   * undelivered messages stay, however old. It does not need `start()` and uses the pool of {@link getDbConnection},
+   * e.g. for a scheduled job; `deleteDeliveredAfter` runs it while the consumer polls.
+   *
+   * @param options.olderThan - How long ago the messages were delivered, at least
+   * @returns The number of deleted messages
+   */
+  deleteDelivered(options: { olderThan: Duration }): Promise<number>
 }
 
 export type {

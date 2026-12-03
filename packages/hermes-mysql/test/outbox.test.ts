@@ -15,7 +15,7 @@ import {
   migrate,
   type OutboxConsumer,
 } from '../src/index.js'
-import { claimPartitionsQuery, pendingPartitionsQuery } from '../src/createPollingStore.js'
+import { claimPartitionsQuery, deliveredMessagesQuery, pendingPartitionsQuery } from '../src/createPollingStore.js'
 import { migrationLockName } from '../src/migrate.js'
 import { createMySql } from './mysql.js'
 import { measure } from './reads.js'
@@ -1017,6 +1017,137 @@ describe('Lag', () => {
       await collect()
 
       expect(getLag).toHaveBeenCalledTimes(1)
+    })
+  })
+})
+
+describe('Deleting delivered messages', () => {
+  /**
+   * Adds messages straight in SQL: `count` of every kind, as `<consumer>/<partition>/<kind>-<i>`. `old` were delivered
+   * an hour ago, `recent` a second ago, `pending` were never delivered (but added an hour ago).
+   */
+  const addMessages = async (pool: Pool, consumerName: string, partitionKey: string, count: number) => {
+    for (const [kind, deliveredAt] of [
+      ['old', 'NOW(6) - INTERVAL 1 HOUR'],
+      ['recent', 'NOW(6) - INTERVAL 1 SECOND'],
+      ['pending', 'NULL'],
+    ]) {
+      await pool.query('SET SESSION cte_max_recursion_depth = ?', [count + 1])
+      await pool.query(
+        `INSERT INTO \`hermes_outbox\`
+           (\`consumer_name\`, \`partition_key\`, \`message_id\`, \`message_type\`, \`data\`, \`added_at\`, \`delivered_at\`)
+         WITH RECURSIVE n (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?)
+         SELECT ?, ?, CONCAT(?, '/', ?, '/', ?, '-', i), 'Test', '{}', NOW(6) - INTERVAL 1 HOUR, ${deliveredAt} FROM n`,
+        [count, consumerName, partitionKey, consumerName, partitionKey, kind],
+      )
+    }
+  }
+  const messageIds = async (pool: Pool) =>
+    (await select<{ message_id: string }>(pool, 'SELECT `message_id` FROM `hermes_outbox` ORDER BY `message_id`')).map(
+      (row) => row.message_id,
+    )
+
+  test('deletes only the messages delivered before the given age, of its own consumer and partition', async () => {
+    await mysql.withDatabase(async ({ options, pool }) => {
+      await migrate(pool)
+      await addMessages(pool, 'app', 'p1', 2)
+      await addMessages(pool, 'app', 'p2', 2)
+      await addMessages(pool, 'other', 'p1', 2)
+
+      const ofPartition = createConsumer(options, () => {}, { partitionKey: 'p2' })
+
+      expect(await ofPartition.deleteDelivered({ olderThan: Duration.ofMinutes(1) })).toBe(2)
+      expect((await messageIds(pool)).filter((id) => id.startsWith('app/p2/'))).toEqual([
+        'app/p2/pending-1',
+        'app/p2/pending-2',
+        'app/p2/recent-1',
+        'app/p2/recent-2',
+      ])
+
+      expect(await createConsumer(options, () => {}).deleteDelivered({ olderThan: Duration.ofMinutes(1) })).toBe(2)
+      expect(await messageIds(pool)).toEqual([
+        'app/p1/pending-1',
+        'app/p1/pending-2',
+        'app/p1/recent-1',
+        'app/p1/recent-2',
+        'app/p2/pending-1',
+        'app/p2/pending-2',
+        'app/p2/recent-1',
+        'app/p2/recent-2',
+        'other/p1/old-1',
+        'other/p1/old-2',
+        'other/p1/pending-1',
+        'other/p1/pending-2',
+        'other/p1/recent-1',
+        'other/p1/recent-2',
+      ])
+
+      await ofPartition.getDbConnection().end()
+    })
+  })
+
+  test('deletes more than one batch, and reads only the messages it deletes', async () => {
+    await mysql.withDatabase(async ({ options, pool }) => {
+      await migrate(pool)
+      await addMessages(pool, 'app', 'p1', 1500)
+      await addMessages(pool, 'other', 'p1', 1500)
+      await pool.query('ANALYZE TABLE `hermes_outbox`')
+
+      for (const partitionKey of [undefined, 'p1']) {
+        const { text, params } = deliveredMessagesQuery({
+          consumerName: 'app',
+          partitionKey,
+          olderThan: Duration.ofMinutes(1),
+          limit: 1000,
+        })
+        const found = await measure(pool, text, params)
+
+        expect(found.plan).toMatch(/range scan on m using idx_hermes_outbox_(pending|partition)/)
+        expect(found.rows).toHaveLength(1000)
+        // 1000 of the 1,500 old ones; the 7,500 others are never read
+        expect(found.rowsRead).toBeLessThan(1100)
+      }
+
+      const consumer = createConsumer(options, () => {})
+
+      expect(await consumer.deleteDelivered({ olderThan: Duration.ofMinutes(1) })).toBe(1500)
+      expect(await consumer.deleteDelivered({ olderThan: Duration.ofMinutes(1) })).toBe(0)
+      const [{ n }] = await select<{ n: string }>(
+        pool,
+        "SELECT COUNT(*) AS n FROM `hermes_outbox` WHERE `consumer_name` = 'app' AND `message_id` LIKE '%/old-%'",
+      )
+
+      expect(Number(n)).toBe(0)
+
+      await consumer.getDbConnection().end()
+    })
+  })
+
+  test('deleteDeliveredAfter deletes on start and then every deleteDeliveredAfter', async () => {
+    await mysql.withDatabase(async ({ options, pool }) => {
+      await migrate(pool)
+      await addMessages(pool, 'app', 'p1', 2)
+
+      const deleteDeliveredAfter = Duration.ofSeconds(2)
+      const stop = await createConsumer(options, () => {}, { deleteDeliveredAfter }).start()
+      const remaining = async () => (await messageIds(pool)).join(',')
+      const waitFor = async (expected: string) => {
+        const deadline = Date.now() + 10_000
+
+        while ((await remaining()) !== expected && Date.now() < deadline) {
+          await setTimeout(50)
+        }
+
+        expect(await remaining()).toBe(expected)
+      }
+
+      try {
+        await waitFor('app/p1/pending-1,app/p1/pending-2,app/p1/recent-1,app/p1/recent-2')
+        // the recent ones are 1 second old: older than 2 seconds at the next run, 2 seconds later
+        await waitFor('app/p1/pending-1,app/p1/pending-2')
+      } finally {
+        await stop()
+      }
     })
   })
 })

@@ -1,6 +1,7 @@
 import { assert, createPollingOutbox, useNoOrderingPolicy, usePartitionOrderingPolicy } from '@chassisjs/hermes'
 import { createPool, type Pool } from 'mysql2/promise'
-import { createPollingStore } from './createPollingStore.js'
+import { setTimeout } from 'node:timers/promises'
+import { createPollingStore, deleteDeliveredMessages } from './createPollingStore.js'
 import { migrate } from './migrate.js'
 import { createPollingPool, insertRowsAtomically, OutboxTable } from './sql.js'
 import { type ConsumerCreationParams, type JSONValue, type OutboxConsumer } from './types.js'
@@ -53,7 +54,7 @@ const DefaultLagCountLimit = 10_000
 const createOutboxConsumer = <Message extends JSONValue>(
   params: ConsumerCreationParams<Message>,
 ): OutboxConsumer<Message> => {
-  const { consumerName, partitionKey } = params
+  const { consumerName, partitionKey, deleteDeliveredAfter } = params
   let pool: Pool | null = null
   let isStarted = false
   const getPool = () => {
@@ -65,6 +66,10 @@ const createOutboxConsumer = <Message extends JSONValue>(
   return {
     async start() {
       assert(!isStarted, 'The outbox consumer is already started.')
+      assert(
+        deleteDeliveredAfter === undefined || deleteDeliveredAfter.ms > 0,
+        '`deleteDeliveredAfter` has to be positive.',
+      )
 
       const pollingPool = createPollingPool(params.getOptions(), params.pollingConnectionLimit)
       let stopPolling: () => Promise<void>
@@ -109,11 +114,34 @@ const createOutboxConsumer = <Message extends JSONValue>(
         throw error
       }
 
+      const deleting = new AbortController()
+      const deletingLoop = (async () => {
+        while (deleteDeliveredAfter && !deleting.signal.aborted) {
+          try {
+            await deleteDeliveredMessages(
+              pollingPool,
+              { consumerName, partitionKey },
+              deleteDeliveredAfter,
+              deleting.signal,
+            )
+          } catch (error) {
+            try {
+              params.onDbError?.(error)
+            } catch {
+              // an error of the handler of the application does not stop deleting
+            }
+          }
+
+          await setTimeout(deleteDeliveredAfter.ms, undefined, { signal: deleting.signal }).catch(() => {})
+        }
+      })()
       let stopping: Promise<void> | undefined
 
       return () => {
         stopping ??= (async () => {
           try {
+            deleting.abort()
+            await deletingLoop
             await stopPolling()
             await pollingPool.end()
           } finally {
@@ -157,6 +185,12 @@ const createOutboxConsumer = <Message extends JSONValue>(
       assert(Number.isInteger(countLimit) && countLimit >= 1, '`countLimit` has to be a positive integer.')
 
       return createPollingStore<Message>(getPool, { consumerName, partitionKey }).getLag({ countLimit })
+    },
+
+    async deleteDelivered({ olderThan }) {
+      assert(olderThan.ms >= 0, '`olderThan` cannot be negative.')
+
+      return deleteDeliveredMessages(getPool(), { consumerName, partitionKey }, olderThan)
     },
   }
 }
