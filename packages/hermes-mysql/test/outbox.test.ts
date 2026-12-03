@@ -707,7 +707,8 @@ describe('Review fixes', () => {
 
       expect(claimed.plan).toMatch(/lookup on m using idx_hermes_outbox_partition/)
       expect(claimed.rows).toHaveLength(10)
-      // 50 undelivered messages per partition; with idx_hermes_outbox_pending it would be 1,500 per partition
+      // 50 undelivered messages per partition; with idx_hermes_outbox_pending, MySQL read and sorted the undelivered
+      // messages of the consumer for every partition (20,000 per partition in a lab with 20,000 undelivered messages)
       expect(claimed.rowsRead).toBeLessThan(30 * 50 + 200)
     })
   })
