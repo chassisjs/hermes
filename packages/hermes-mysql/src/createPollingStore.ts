@@ -396,7 +396,8 @@ const deliveredMessagesQuery = ({
 /**
  * Deletes the messages of the consumer (and of its partition, when it has one) delivered more than `olderThan` ago,
  * 1000 at a time: it finds them with a plain `SELECT` ({@link deliveredMessagesQuery}), which locks nothing, and
- * deletes them by their primary key, so it never locks a gap or waits for the inserts of the application.
+ * deletes them by their primary key in a `READ COMMITTED` transaction, whatever the isolation level of the pool, so it
+ * never locks a gap or waits for the inserts of the application.
  *
  * @param pool - A `mysql2` pool
  * @param scope - The consumer and, optionally, the partition
@@ -417,14 +418,21 @@ const deleteDeliveredMessages = async (
     const [rows] = await pool.query<RowDataPacket[]>(text, params)
 
     if (rows.length) {
-      const [result] = await retryOnLockWaitTimeout(() =>
-        pool.query<ResultSetHeader>(
-          `DELETE FROM \`${OutboxTable}\` WHERE \`position\` IN (?) AND \`delivered_at\` IS NOT NULL`,
-          [rows.map(({ position }) => String(position))],
+      // in READ COMMITTED: in REPEATABLE READ, rows deleted meanwhile by another instance would lock the gaps after them
+      deleted += await retryOnLockWaitTimeout(() =>
+        inTransaction(
+          pool,
+          async (connection) => {
+            const [result] = await connection.query<ResultSetHeader>(
+              `DELETE FROM \`${OutboxTable}\` WHERE \`position\` IN (?) AND \`delivered_at\` IS NOT NULL`,
+              [rows.map(({ position }) => String(position))],
+            )
+
+            return result.affectedRows
+          },
+          { readCommitted: true },
         ),
       )
-
-      deleted += result.affectedRows
     }
 
     if (rows.length < MaxRowsPerStatement) {
