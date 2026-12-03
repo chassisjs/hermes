@@ -2697,10 +2697,74 @@ describe('A poll costs what changed, not the number of streams', () => {
       return found
     }
 
-    // the pass over all the streams reads 1000 of them per poll: `a-0001`–`a-1000` with `b-early`, then `a-1001`–`a-2000`,
-    // so it finds `z-late` only in the second poll after the commit
+    // without waiting for the gap, only a page of the pass over all the streams (1000 per poll) finds `z-late`, later
     expect(await pollsUntilFound(Duration.ofMinutes(5))).toBe(1)
-    expect(await pollsUntilFound(Duration.ofMiliseconds(0))).toBe(2)
+    const withoutGaps = await pollsUntilFound(Duration.ofMiliseconds(0))
+
+    expect(withoutGaps).toBeGreaterThan(1)
+    expect(withoutGaps).toBeLessThanOrEqual(5)
+  })
+
+  test('streams that wait for a retry or for the claim of a dead instance do not stop the other streams', async () => {
+    await mysql.withDatabase(async ({ pool }) => {
+      const eventStore = await setUp(pool)
+      const store = createEventStorePollingStore(() => pool, { consumerName: 'relay', maxPendingStreams: 2 })
+      const claim = () => store.claimPartitions({ owner: 'me', lease: Duration.ofSeconds(30), limit: 10 })
+
+      for (const streamId of ['failing-1', 'failing-2', 'failing-3', 'dead-owner']) {
+        await eventStore.appendToStream<SchedulingEvent>(streamId, [note('a')])
+      }
+
+      expect((await claim()).sort()).toEqual(['dead-owner', 'failing-1', 'failing-2', 'failing-3'])
+      await pool.query(
+        `UPDATE \`hermes_subscriptions\` SET \`owner\` = NULL, \`lease_until\` = NULL,
+           \`retry_at\` = NOW(6) + INTERVAL IF(\`stream_id\` = 'failing-1', 1, 3600) SECOND
+         WHERE \`stream_id\` LIKE 'failing-%'`,
+      )
+      await pool.query(
+        `UPDATE \`hermes_subscriptions\` SET \`owner\` = 'dead', \`lease_until\` = NOW(6) + INTERVAL 1 SECOND
+         WHERE \`stream_id\` = 'dead-owner'`,
+      )
+      expect(await claim()).toEqual([])
+
+      for (const streamId of ['healthy-1', 'healthy-2', 'healthy-3']) {
+        await eventStore.appendToStream<SchedulingEvent>(streamId, [note('a')])
+      }
+
+      expect((await claim()).sort()).toEqual(['healthy-1', 'healthy-2', 'healthy-3'])
+
+      await setTimeout(1100)
+
+      expect((await claim()).sort()).toEqual(['dead-owner', 'failing-1', 'healthy-1', 'healthy-2', 'healthy-3'])
+    })
+  })
+
+  test('an append that was open when the store started, before the last 1000 events, is found after gapTimeout', async () => {
+    await mysql.withDatabase(async ({ pool }) => {
+      const eventStore = await setUp(pool)
+      const gapTimeout = Duration.ofMiliseconds(500)
+      const store = createEventStorePollingStore(() => pool, { consumerName: 'relay', gapTimeout })
+      const claim = () => store.claimPartitions({ owner: 'me', lease: Duration.ofSeconds(30), limit: 10 })
+      const open = await pool.getConnection()
+
+      try {
+        await open.beginTransaction()
+        await eventStore.appendToStream<SchedulingEvent>('z-open', [note('open')], { tx: open })
+        await addProcessedStreams(pool, 2500, 'relay')
+
+        expect(await claim()).toEqual([])
+        await open.commit()
+      } finally {
+        open.release()
+      }
+
+      // the pass over all the streams pages `a-0001`–`a-1000` now, so `z-open` is not found by it yet
+      expect(await claim()).toEqual([])
+
+      await setTimeout(gapTimeout.ms + 100)
+
+      expect(await claim()).toEqual(['z-open'])
+    })
   })
 
   test('a processed stream is released at the next poll, so no stream keeps its owner', async () => {

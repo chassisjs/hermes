@@ -157,7 +157,7 @@ const changedStreamsQuery = (params: { consumerName: string; limit: number; owne
  */
 const newEventsQuery = (params: { after: string; limit: number }) => ({
   text: `SELECT \`global_position\`, \`stream_id\` FROM \`${EventsTable}\`
-    WHERE \`global_position\` > ?
+    WHERE \`global_position\` > CAST(? AS UNSIGNED)
     ORDER BY \`global_position\`
     LIMIT ?`,
   params: [params.after, params.limit] as unknown[],
@@ -165,8 +165,9 @@ const newEventsQuery = (params: { after: string; limit: number }) => ({
 
 /**
  * Checks the given streams for a consumer, by their primary keys: whether the consumer has no row for the stream yet
- * (`is_new`), whether the stream has events it has not processed (`changed`), and whether `owner` can claim it now
- * (`is_free`: not claimed by another instance, or the claim expired, and not waiting for a retry).
+ * (`is_new`), whether the stream has events it has not processed (`changed`), and how many microseconds `owner` has
+ * to wait before it can claim it (`wait_us`: until the retry of a failed event, or until the claim of another
+ * instance expires; 0 when it can claim it now).
  *
  * @param params.consumerName - The consumer
  * @param params.owner - The instance that claims
@@ -176,8 +177,10 @@ const streamsToCheckQuery = (params: { consumerName: string; owner: string; stre
   text: `SELECT s.\`stream_id\`,
       sub.\`stream_id\` IS NULL AS is_new,
       sub.\`stream_id\` IS NULL OR s.\`version\` > sub.\`version\` AS changed,
-      (sub.\`owner\` = ? OR sub.\`lease_until\` IS NULL OR sub.\`lease_until\` < NOW(6))
-        AND (sub.\`retry_at\` IS NULL OR sub.\`retry_at\` <= NOW(6)) AS is_free
+      GREATEST(
+        IF(sub.\`retry_at\` > NOW(6), TIMESTAMPDIFF(MICROSECOND, NOW(6), sub.\`retry_at\`), 0),
+        IF(sub.\`owner\` <> ? AND sub.\`lease_until\` > NOW(6), TIMESTAMPDIFF(MICROSECOND, NOW(6), sub.\`lease_until\`), 0)
+      ) AS wait_us
     FROM \`${StreamsTable}\` s
     LEFT JOIN \`${SubscriptionsTable}\` sub ON sub.\`consumer_name\` = ? AND sub.\`stream_id\` = s.\`stream_id\`
     WHERE s.\`stream_id\` IN (?) AND s.\`version\` > 0`,
