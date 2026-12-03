@@ -2705,7 +2705,7 @@ describe('A poll costs what changed, not the number of streams', () => {
     expect(withoutGaps).toBeLessThanOrEqual(5)
   })
 
-  test('streams that wait for a retry or for the claim of a dead instance do not stop the other streams', async () => {
+  test('streams that wait for a retry or for the claim of another instance do not stop the other streams', async () => {
     await mysql.withDatabase(async ({ pool }) => {
       const eventStore = await setUp(pool)
       const store = createEventStorePollingStore(() => pool, { consumerName: 'relay', maxPendingStreams: 2 })
@@ -2733,6 +2733,14 @@ describe('A poll costs what changed, not the number of streams', () => {
 
       expect((await claim()).sort()).toEqual(['healthy-1', 'healthy-2', 'healthy-3'])
 
+      // the other instance released its stream, which got a new event: no need to wait for the end of its claim
+      await pool.query(
+        "UPDATE `hermes_subscriptions` SET `owner` = NULL, `lease_until` = NULL WHERE `stream_id` = 'dead-owner'",
+      )
+      await eventStore.appendToStream<SchedulingEvent>('dead-owner', [note('b')])
+
+      expect((await claim()).sort()).toEqual(['dead-owner', 'healthy-1', 'healthy-2', 'healthy-3'])
+
       await setTimeout(1100)
 
       expect((await claim()).sort()).toEqual(['dead-owner', 'failing-1', 'healthy-1', 'healthy-2', 'healthy-3'])
@@ -2742,7 +2750,7 @@ describe('A poll costs what changed, not the number of streams', () => {
   test('an append that was open when the store started, before the last 1000 events, is found after gapTimeout', async () => {
     await mysql.withDatabase(async ({ pool }) => {
       const eventStore = await setUp(pool)
-      const gapTimeout = Duration.ofMiliseconds(500)
+      const gapTimeout = Duration.ofSeconds(3)
       const store = createEventStorePollingStore(() => pool, { consumerName: 'relay', gapTimeout })
       const claim = () => store.claimPartitions({ owner: 'me', lease: Duration.ofSeconds(30), limit: 10 })
       const open = await pool.getConnection()
