@@ -29,20 +29,56 @@ const Columns = '`position`, `partition_key`, `message_id`, `message_type`, `att
 const microseconds = (duration: Duration) => Math.round(duration.ms * 1000)
 
 /**
- * Finds the partitions with undelivered messages with a loose index scan of `idx_hermes_outbox_pending_partitions`
- * (`Using index for group-by`): one index lookup per partition, however many undelivered messages they have. The
- * `GROUP BY` names all the columns of the index, because MySQL uses the loose index scan only for a leftmost prefix of
- * it. A recursive CTE with a correlated `MIN(partition_key) ... > previous` does not work here: MySQL does not use a
- * range on `partition_key` in it and scans all the undelivered messages for every partition.
+ * Finds the partitions with undelivered messages from `idx_hermes_outbox_pending_partitions` (`consumer_name`,
+ * `delivered_at`, `partition_key`), a covering index, so it never reads the delivered messages. When a partition has
+ * many undelivered messages, MySQL reads it with a skip scan (one index lookup per partition); otherwise it reads the
+ * undelivered messages of the consumer and groups them. The `GROUP BY` names all the columns of the index, because
+ * MySQL uses the skip scan only for a leftmost prefix of it. The index is forced: MySQL picked
+ * `idx_hermes_outbox_pending` on some servers, which is not covering and reads every undelivered row.
+ *
+ * A recursive CTE with a correlated `MIN(partition_key) ... > previous` does not work here: MySQL does not use a range
+ * on `partition_key` in it and scans all the undelivered messages for every partition.
  *
  * @param scope - The consumer and, optionally, the partition
  */
 const pendingPartitionsQuery = ({ consumerName, partitionKey }: PollingStoreScope) => ({
-  text: `SELECT m.\`partition_key\` FROM \`${OutboxTable}\` m
+  text: `SELECT m.\`partition_key\` FROM \`${OutboxTable}\` m FORCE INDEX (\`idx_hermes_outbox_pending_partitions\`)
     WHERE m.\`consumer_name\` = ?${partitionKey === undefined ? '' : ' AND m.`partition_key` = ?'}
       AND m.\`delivered_at\` IS NULL
     GROUP BY m.\`consumer_name\`, m.\`delivered_at\`, m.\`partition_key\``,
   params: partitionKey === undefined ? [consumerName] : [consumerName, partitionKey],
+})
+
+/**
+ * Claims the free partitions whose first undelivered message is due, with `FOR UPDATE SKIP LOCKED`. It reads the first
+ * undelivered message of every partition with `idx_hermes_outbox_partition`, forced: MySQL picked
+ * `idx_hermes_outbox_pending` on some servers, which reads all the undelivered messages of the consumer for every
+ * partition (4.6 s instead of 24 ms for 20,000 messages in 300 partitions).
+ *
+ * @param params - The consumer, optionally the partition, the instance that claims and the maximum number of partitions
+ */
+const claimPartitionsQuery = ({
+  consumerName,
+  partitionKey,
+  owner,
+  limit,
+}: PollingStoreScope & { owner: string; limit: number }) => ({
+  text: `SELECT p.\`partition_key\` FROM \`${PartitionTable}\` p
+    WHERE p.\`consumer_name\` = ?${partitionKey === undefined ? '' : ' AND p.`partition_key` = ?'}
+      AND (p.\`claimed_by\` = ? OR p.\`claimed_until\` IS NULL OR p.\`claimed_until\` < NOW(6))
+      AND (
+        SELECT m.\`next_attempt_at\` IS NULL OR m.\`next_attempt_at\` <= NOW(6)
+        FROM \`${OutboxTable}\` m FORCE INDEX (\`idx_hermes_outbox_partition\`)
+        WHERE m.\`consumer_name\` = p.\`consumer_name\`
+          AND m.\`partition_key\` = p.\`partition_key\`
+          AND m.\`delivered_at\` IS NULL
+        ORDER BY m.\`position\`
+        LIMIT 1
+      )
+    ORDER BY p.\`claimed_until\`
+    LIMIT ?
+    FOR UPDATE OF p SKIP LOCKED`,
+  params: [...(partitionKey === undefined ? [consumerName] : [consumerName, partitionKey]), owner, limit] as unknown[],
 })
 
 /**
@@ -55,10 +91,9 @@ const pendingPartitionsQuery = ({ consumerName, partitionKey }: PollingStoreScop
  * rows of `hermes_outbox` by their primary key, which locks only those rows in `REPEATABLE READ` too. Still, use a
  * pool of {@link createPollingPool}, whose connections run in `READ COMMITTED`.
  *
- * `claimPartitions` first finds the partitions with undelivered messages with a loose index scan (one index lookup
- * per partition, see {@link pendingPartitionsQuery}), so the cost of a poll does not grow with the number of
- * undelivered messages, but it grows with the number of partitions that have them. It adds the new ones to
- * `hermes_outbox_partition` and removes the free partitions without undelivered messages. It reads the messages with
+ * `claimPartitions` first finds the partitions with undelivered messages (see {@link pendingPartitionsQuery}), so the
+ * cost of a poll does not grow with the delivered messages. It adds the new ones to `hermes_outbox_partition` and
+ * removes the free partitions without undelivered messages. Then it claims them ({@link claimPartitionsQuery}). It reads the messages with
  * plain `SELECT`s: in MySQL, a subquery of `INSERT ... SELECT` or `DELETE` locks the rows it reads, so it would wait
  * for the open transactions of the application. It does it before the claim, in other statements, so it does not hold
  * the locks of the partitions while it claims them. The next poll adds a removed partition again when it gets new
@@ -236,24 +271,8 @@ const createPollingStore = <Message>(
       return inTransaction(
         pool,
         async (connection) => {
-          const [rows] = await connection.query<RowDataPacket[]>(
-            `SELECT p.\`partition_key\` FROM \`${PartitionTable}\` p
-           WHERE ${partitionWhere}
-             AND (p.\`claimed_by\` = ? OR p.\`claimed_until\` IS NULL OR p.\`claimed_until\` < NOW(6))
-             AND (
-               SELECT m.\`next_attempt_at\` IS NULL OR m.\`next_attempt_at\` <= NOW(6)
-               FROM \`${OutboxTable}\` m
-               WHERE m.\`consumer_name\` = p.\`consumer_name\`
-                 AND m.\`partition_key\` = p.\`partition_key\`
-                 AND m.\`delivered_at\` IS NULL
-               ORDER BY m.\`position\`
-               LIMIT 1
-             )
-           ORDER BY p.\`claimed_until\`
-           LIMIT ?
-           FOR UPDATE OF p SKIP LOCKED`,
-            [...partitionParams, owner, limit],
-          )
+          const { text, params } = claimPartitionsQuery({ ...scope, owner, limit })
+          const [rows] = await connection.query<RowDataPacket[]>(text, params)
           const partitionKeys = rows.map((row) => String(row.partition_key))
 
           if (partitionKeys.length) {
@@ -346,4 +365,4 @@ const createPollingStore = <Message>(
   }
 }
 
-export { createPollingStore, pendingPartitionsQuery, type PollingStoreScope }
+export { claimPartitionsQuery, createPollingStore, pendingPartitionsQuery, type PollingStoreScope }

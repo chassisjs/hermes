@@ -50,6 +50,12 @@ type EventStoreConsumerBaseParams = {
    */
   startFrom?: 'beginning' | 'end'
   /**
+   * How long a poll waits for an append that took a position in `hermes_events` and has not committed yet. Set it
+   * longer than the longest transaction that appends; a later commit is still found by the slow pass over all the
+   * streams. @defaultValue 5 minutes
+   */
+  gapTimeout?: Duration
+  /**
    * Called on every failed attempt to handle an event, e.g. to raise an alarm: `message.message` is the event, and
    * `message.attempts` the number of its failed attempts before this one.
    */
@@ -106,6 +112,7 @@ const startConsumer = async (
     const store = createEventStorePollingStore(() => pollingPool, {
       consumerName: params.consumerName,
       startFrom: params.startFrom,
+      gapTimeout: params.gapTimeout,
     })
     const pollingOutbox = createPollingOutbox<RecordedEvent>({
       policy: usePartitionOrderingPolicy(store, { maxPartitions: params.maxPartitions }),
