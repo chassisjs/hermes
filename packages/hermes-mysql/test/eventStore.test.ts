@@ -2718,17 +2718,20 @@ describe('A poll costs what changed, not the number of streams', () => {
   test('streams that wait for a retry or for the claim of another instance do not stop the other streams', async () => {
     await mysql.withDatabase(async ({ pool }) => {
       const eventStore = await setUp(pool)
-      const store = createEventStorePollingStore(() => pool, { consumerName: 'relay', maxPendingStreams: 2 })
-      const claim = () => store.claimPartitions({ owner: 'me', lease: Duration.ofSeconds(30), limit: 10 })
+      // with 1 stream to check, a poll reads one page of new events up to 10 such streams: the 12 waiting ones must not
+      // count, or the healthy streams would never be read
+      const store = createEventStorePollingStore(() => pool, { consumerName: 'relay', maxPendingStreams: 1 })
+      const claim = () => store.claimPartitions({ owner: 'me', lease: Duration.ofSeconds(30), limit: 20 })
+      const failing = Array.from({ length: 12 }, (_, i) => `failing-${String(i + 1).padStart(2, '0')}`)
 
-      for (const streamId of ['failing-1', 'failing-2', 'failing-3', 'dead-owner']) {
+      for (const streamId of [...failing, 'dead-owner']) {
         await eventStore.appendToStream<SchedulingEvent>(streamId, [note('a')])
       }
 
-      expect((await claim()).sort()).toEqual(['dead-owner', 'failing-1', 'failing-2', 'failing-3'])
+      expect((await claim()).sort()).toEqual(['dead-owner', ...failing])
       await pool.query(
         `UPDATE \`hermes_subscriptions\` SET \`owner\` = NULL, \`lease_until\` = NULL,
-           \`retry_at\` = NOW(6) + INTERVAL IF(\`stream_id\` = 'failing-1', 3, 3600) SECOND
+           \`retry_at\` = NOW(6) + INTERVAL IF(\`stream_id\` = 'failing-01', 3, 3600) SECOND
          WHERE \`stream_id\` LIKE 'failing-%'`,
       )
       await pool.query(
@@ -2753,7 +2756,7 @@ describe('A poll costs what changed, not the number of streams', () => {
 
       await setTimeout(3100)
 
-      expect((await claim()).sort()).toEqual(['dead-owner', 'failing-1', 'healthy-1', 'healthy-2', 'healthy-3'])
+      expect((await claim()).sort()).toEqual(['dead-owner', 'failing-01', 'healthy-1', 'healthy-2', 'healthy-3'])
     })
   })
 
